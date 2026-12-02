@@ -16,6 +16,7 @@ class LocaleProvider with ChangeNotifier {
     "de": "Deutsch",
     "it": "Italiano",
     "pt": "Português (Brasil)",
+    "ar": "العربية",
     "fa": "فارسی",
     "zh": "中文",
     "tr": "Türkçe",
