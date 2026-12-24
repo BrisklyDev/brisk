@@ -31,39 +31,100 @@ bool checkDownloadPauseSupport(Map<String, String> headers) {
       contentRange.isNotNullOrBlank;
 }
 
+String _safeDecodeComponent(String value) {
+  try {
+    return Uri.decodeComponent(value);
+  } on ArgumentError {
+    return value;
+  }
+}
+
 String? extractFilenameFromHeaders(Map<String, String> headers) {
-  final contentDisposition = headers['content-disposition'];
+  final contentDisposition =
+      headers['content-disposition'] ?? headers['Content-Disposition'];
   if (contentDisposition == null) return null;
-  List<String> tokens = contentDisposition.split(";");
+  final tokens = contentDisposition.split(';');
   String? filename;
-  for (var i = 0; i < tokens.length; i++) {
-    if (tokens[i].contains('filename')) {
-      filename = !tokens[i].contains('"')
-          ? tokens[i].substring(tokens[i].indexOf("=") + 1, tokens[i].length)
-          : tokens[i]
-              .substring(tokens[i].indexOf("=") + 2, tokens[i].length - 1);
+  for (final rawToken in tokens) {
+    final token = rawToken.trim();
+    final lowerToken = token.toLowerCase();
+    if (lowerToken.startsWith('filename*=')) {
+      var value = token.substring('filename*='.length).trim();
+      final encodingPrefixEnd = value.indexOf("''");
+      if (encodingPrefixEnd != -1) {
+        value = value.substring(encodingPrefixEnd + 2);
+      }
+      filename = _safeDecodeComponent(value.replaceAll('"', '').trim());
+      break;
+    }
+    if (lowerToken.startsWith('filename=')) {
+      var value = token.substring('filename='.length).trim();
+      if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+        value = value.substring(1, value.length - 1);
+      }
+      filename = _safeDecodeComponent(value);
     }
   }
-  if (filename != null && filename.startsWith("UTF-8''")) {
-    filename = filename.replaceAll("UTF-8''", "");
-  }
-  return filename;
+  return (filename != null && filename.isNotEmpty) ? filename : null;
 }
 
 String extractFileNameFromUrl(String url) {
-  final slashIndex = url.lastIndexOf('/');
-  final dotIndex = url.lastIndexOf('.');
-  final tailingStr = url.substring(slashIndex + 1);
-  if (tailingStr.contains("?")) {
-    return tailingStr.substring(0, tailingStr.indexOf("?"));
+  final trimmed = url.trim();
+  final uri = Uri.tryParse(trimmed);
+  if (uri != null) {
+    if (uri.pathSegments.isNotEmpty) {
+      final lastSegment = uri.pathSegments.lastWhere(
+        (s) => s.isNotEmpty,
+        orElse: () => '',
+      );
+      if (lastSegment.isNotEmpty) {
+        return _safeDecodeComponent(lastSegment);
+      }
+    }
+    return 'download';
   }
-  return (url.substring(dotIndex).contains('?'))
-      ? url.substring(slashIndex + 1, url.lastIndexOf('?'))
-      : url.substring(slashIndex + 1);
+  final queryIndex = trimmed.indexOf('?');
+  final pathPart = queryIndex == -1 ? trimmed : trimmed.substring(0, queryIndex);
+  final slashIndex = pathPart.lastIndexOf('/');
+  if (slashIndex != -1 && slashIndex + 1 < pathPart.length) {
+    final candidate = pathPart.substring(slashIndex + 1);
+    if (candidate.isNotEmpty) {
+      return _safeDecodeComponent(candidate);
+    }
+  }
+  return 'download';
 }
 
 bool isUrlValid(String url) {
-  return Uri.tryParse(url)?.hasAbsolutePath ?? false;
+  final trimmed = url.trim();
+  if (trimmed.isEmpty) return false;
+  final uri = Uri.tryParse(trimmed);
+  return uri != null &&
+      (uri.scheme == 'http' || uri.scheme == 'https') &&
+      uri.host.isNotEmpty;
+}
+
+int? _parseContentLengthFromHeaders(
+  Map<String, String> headers,
+  int statusCode,
+) {
+  if (statusCode == 206) {
+    final contentRange = headers['content-range'] ?? headers['Content-Range'];
+    if (contentRange != null) {
+      final slashIndex = contentRange.lastIndexOf('/');
+      if (slashIndex != -1 && slashIndex + 1 < contentRange.length) {
+        final totalStr = contentRange.substring(slashIndex + 1).trim();
+        final parsedTotal = int.tryParse(totalStr);
+        if (parsedTotal != null) {
+          return parsedTotal;
+        }
+      }
+    }
+  }
+  final contentLengthHeader =
+      headers['content-length'] ?? headers['Content-Length'];
+  if (contentLengthHeader == null) return null;
+  return int.tryParse(contentLengthHeader.trim());
 }
 
 List<int> calculateByteStartAndByteEnd(
@@ -143,13 +204,19 @@ Future<FileInfo?> sendFileInfoRequest(
   bool useGet = false,
   Map<String, String> headers = const {},
 }) async {
-  Completer<FileInfo?> completer = Completer();
+  final completer = Completer<FileInfo?>();
   final request = http.Request(
     useGet ? "GET" : "HEAD",
-    Uri.parse(downloadItem.downloadUrl),
+    Uri.parse(downloadItem.downloadUrl.trim()),
   );
   if (!headers.containsKeyIgnoreCase("User-Agent")) {
     request.headers.addAll(userAgentHeader);
+  }
+  if (!headers.containsKeyIgnoreCase("Accept-Encoding")) {
+    request.headers['Accept-Encoding'] = 'identity';
+  }
+  if (useGet && !headers.containsKeyIgnoreCase("Range")) {
+    request.headers['Range'] = 'bytes=0-0';
   }
   if (headers.isNotEmpty) {
     request.headers.addAll(headers);
@@ -159,47 +226,63 @@ Future<FileInfo?> sendFileInfoRequest(
     client
         .send(request)
         .asStream()
-        .timeout(Duration(seconds: 10))
-        .listen((streamedResponse) {
+        .timeout(const Duration(seconds: 10))
+        .listen((streamedResponse) async {
       try {
-        final headers = streamedResponse.headers;
-        var filename = extractFilenameFromHeaders(headers);
+        final responseHeaders = streamedResponse.headers;
+        final filename = extractFilenameFromHeaders(responseHeaders);
         if (filename != null) {
           downloadItem.fileName = filename;
         }
-        print(streamedResponse.statusCode.toString());
-        if (headers["content-length"] == null ||
-            !streamedResponse.statusCode.toString().startsWith("2")) {
+        final statusCode = streamedResponse.statusCode;
+        final contentLength =
+            _parseContentLengthFromHeaders(responseHeaders, statusCode);
+        if (contentLength == null || !statusCode.toString().startsWith("2")) {
           if (ignoreException) {
-            completer.complete(null);
+            if (!completer.isCompleted) completer.complete(null);
             return;
           }
-          completer.completeError(
-              Exception("Failed to retrieve result from the given URL"));
+          final reason = !statusCode.toString().startsWith("2")
+              ? "Server returned HTTP $statusCode"
+              : "Server did not return Content-Length (HTTP $statusCode)";
+          if (!completer.isCompleted) {
+            completer.completeError(Exception(reason));
+          }
           return;
         }
-        downloadItem.contentLength = int.parse(headers["content-length"]!);
-        downloadItem.fileName = Uri.decodeComponent(downloadItem.fileName);
-        final supportsPause = checkDownloadPauseSupport(headers);
+        downloadItem.contentLength = contentLength;
+        downloadItem.fileName = _safeDecodeComponent(downloadItem.fileName);
+        final supportsPause =
+            statusCode == 206 || checkDownloadPauseSupport(responseHeaders);
         final data = FileInfo(
           supportsPause,
           downloadItem.fileName,
           downloadItem.contentLength,
         );
-        completer.complete(data);
-      } finally {
-        if (useGet) {
-          client.close();
+        if (!completer.isCompleted) completer.complete(data);
+      } catch (e) {
+        if (!completer.isCompleted) {
+          completer.completeError(e);
         }
+      } finally {
+        try {
+          await streamedResponse.stream.drain();
+        } catch (_) {}
+        client.close();
       }
-    }).onError((e) {
-      print(e);
-      completer.completeError(
-        Exception("Could not retrieve result from the given URL"),
-      );
+    }, onError: (e) {
+      client.close();
+      if (!completer.isCompleted) {
+        completer.completeError(
+          Exception("Could not retrieve result from the given URL: $e"),
+        );
+      }
     });
   } catch (e) {
-    completer.completeError(e);
+    client.close();
+    if (!completer.isCompleted) {
+      completer.completeError(e);
+    }
   }
   return completer.future;
 }
