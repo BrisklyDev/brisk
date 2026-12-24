@@ -7,6 +7,7 @@ import 'package:brisk/constants/download_type.dart';
 import 'package:brisk/constants/file_type.dart';
 import 'package:brisk/l10n/app_localizations.dart';
 import 'package:brisk/model/isolate/isolate_args.dart';
+import 'package:brisk/util/app_logger.dart';
 import 'package:brisk/util/download_engine_util.dart';
 import 'package:brisk/util/ffmpeg.dart';
 import 'package:brisk/constants/automatic_download_capture_behaviour.dart';
@@ -77,13 +78,14 @@ class DownloadAdditionUiUtil {
     additionalPop = false,
     Map<String, String> headers = const {},
   }) {
+    final trimmedUrl = url.trim();
     final loc = AppLocalizations.of(context)!;
     windowManager.show().then((value) => WindowToFront.activate());
-    if (url.contains('\n')) {
-      _handleMultiUrl(url, context, loc);
+    if (trimmedUrl.contains('\n')) {
+      _handleMultiUrl(trimmedUrl, context, loc);
       return;
     }
-    if (!isUrlValid(url)) {
+    if (!isUrlValid(trimmedUrl)) {
       showDialog(
         context: context,
         builder: (_) => ErrorDialog(
@@ -97,12 +99,12 @@ class DownloadAdditionUiUtil {
       );
       return;
     }
-    final item = DownloadItem.fromUrl(url);
+    final item = DownloadItem.fromUrl(trimmedUrl);
     item.requestHeaders = headers;
     _spawnFileInfoRetrieverIsolate(item).then((rPort) {
       context.loaderOverlay.show();
       retrieveFileInfo(rPort).then((fileInfo) {
-        fileInfo.url = url;
+        fileInfo.url = trimmedUrl;
         context.loaderOverlay.hide();
         if (updateDialog) {
           handleUpdateDownloadUrl(
@@ -116,9 +118,10 @@ class DownloadAdditionUiUtil {
         }
       }).onError(
         (e, s) {
-          /// TODO Add log files
+          final errorReason = _formatFileInfoError(e);
+          Logger.log("Failed to retrieve file info for $trimmedUrl: $errorReason\n$s");
           _cancelRequest(context);
-          showFileInfoErrorDialog(context);
+          showFileInfoErrorDialog(context, errorReason: errorReason);
         },
       );
     });
@@ -160,25 +163,48 @@ class DownloadAdditionUiUtil {
         return;
       }).onError(
         (e, s) {
+          final errorReason = _formatFileInfoError(e);
+          Logger.log("Failed to retrieve batch file info: $errorReason\n$s");
           _cancelRequest(context);
-          showFileInfoErrorDialog(context);
+          showFileInfoErrorDialog(context, errorReason: errorReason);
         },
       );
     });
   }
 
-  static void showFileInfoErrorDialog(BuildContext context) {
+  static String? _formatFileInfoError(Object? error) {
+    if (error == null) return null;
+    String raw;
+    if (error is List && error.isNotEmpty) {
+      raw = error.first.toString();
+    } else {
+      raw = error.toString();
+    }
+    const prefix = 'Exception: ';
+    if (raw.startsWith(prefix)) {
+      raw = raw.substring(prefix.length);
+    }
+    return raw.trim().isEmpty ? null : raw.trim();
+  }
+
+  static void showFileInfoErrorDialog(
+    BuildContext context, {
+    String? errorReason,
+  }) {
     final loc = AppLocalizations.of(context)!;
     if (_errorDialogVisible) return;
     _errorDialogVisible = true;
+    final description = errorReason != null
+        ? '${loc.err_failedToRetrieveFileInfo_description}\n\nReason: $errorReason'
+        : loc.err_failedToRetrieveFileInfo_description;
     showDialog(
       context: context,
       builder: (_) => ErrorDialog(
         textHeight: 0,
-        height: 200,
+        height: errorReason != null ? 240 : 200,
         width: 380,
         title: loc.err_failedToRetrieveFileInfo_title,
-        description: loc.err_failedToRetrieveFileInfo_description,
+        description: description,
         descriptionHint: loc.err_failedToRetrieveFileInfo_descriptionHint,
       ),
     ).then(

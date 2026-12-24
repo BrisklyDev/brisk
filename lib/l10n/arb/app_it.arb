@@ -301,7 +301,7 @@
   "extension_restart_failed": "Impossibile riavviare il server estensione!",
   "donationPrompt_title": "Ti piace Brisk?",
   "donationPrompt_description": "Il tuo supporto aiuta a finanziare lo sviluppo continuo, i miglioramenti e le nuove funzionalità.",
-  "donationPrompt_neverShowAgain": "Non visualizzare più"
+  "donationPrompt_neverShowAgain": "Non visualizzare più",
   "settings_engine_speedLimit": "Limite velocità per download",
   "settings_engine_speedLimit_unsupported": "I limiti di velocità sono supportati solo dal motore Performance (Kasma).",
   "briskUpdated": "Brisk aggiornato",

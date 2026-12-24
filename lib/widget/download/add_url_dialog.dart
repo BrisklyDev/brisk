@@ -298,7 +298,7 @@ class _AddUrlDialogState extends State<AddUrlDialog> {
   }
 
   void _onAddPressed(BuildContext context) {
-    final url = txtController.text;
+    final url = txtController.text.trim();
     Map<String, String> headers = headerControllers.map(
       (keyController, valueController) => MapEntry(
         keyController.text,
